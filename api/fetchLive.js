@@ -1,10 +1,9 @@
-// api/fetchLive.js — DPBOSS Live Data Proxy with Server-Side Cache
-// ================================================================
-// In-memory cache ensures sub-100ms responses for repeated requests.
-// Fresh data is fetched from dpboss.net at most once every 20 seconds.
+// api/fetchLive.js — DPBOSS Live Data Proxy with Per-URL Server-Side Cache
+// =========================================================================
+// In-memory cache keyed by targetUrl ensures sub-100ms responses and prevents
+// cache collisions across different pages (e.g. home vs jackpot-history).
 
-let cachedHTML = null;
-let cacheTimestamp = 0;
+const cache = new Map();
 const CACHE_TTL_MS = 20000; // 20 seconds cache
 
 async function fetchFreshData(targetUrl) {
@@ -24,50 +23,42 @@ async function fetchFreshData(targetUrl) {
 }
 
 module.exports = async function handler(req, res) {
-  // Set CORS headers immediately
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-  
-  // Handle CORS preflight
+
   if (req.method === 'OPTIONS') {
     return res.status(200).end();
   }
 
+  const targetUrl = (req.query && req.query.url) || 'https://dpbossss.com/';
+  const cached = cache.get(targetUrl);
+  const now = Date.now();
+
   try {
-    const targetUrl = req.query.url || "https://dpbossss.boston/";
-    const now = Date.now();
-    const cacheAge = now - cacheTimestamp;
-    
-    // Serve from cache if fresh (< 20 sec old)
-    if (cachedHTML && cacheAge < CACHE_TTL_MS) {
+    if (cached && now - cached.timestamp < CACHE_TTL_MS) {
+      const cacheAge = now - cached.timestamp;
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.setHeader('X-Cache', 'HIT');
       res.setHeader('X-Cache-Age', Math.round(cacheAge / 1000) + 's');
-      // Allow CDN edge to cache for 15 sec, serve stale for 30 sec while revalidating
       res.setHeader('Cache-Control', 's-maxage=15, stale-while-revalidate=30');
-      return res.status(200).send(cachedHTML);
+      return res.status(200).send(cached.html);
     }
 
-    // Cache miss or stale — fetch fresh data
     const text = await fetchFreshData(targetUrl);
-    
-    // Update cache
-    cachedHTML = text;
-    cacheTimestamp = Date.now();
+    cache.set(targetUrl, { html: text, timestamp: Date.now() });
 
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.setHeader('X-Cache', 'MISS');
     res.setHeader('Cache-Control', 's-maxage=15, stale-while-revalidate=30');
-    res.status(200).send(text);
+    return res.status(200).send(text);
   } catch (error) {
-    // If we have stale cache, serve it even on error (better than nothing)
-    if (cachedHTML) {
+    if (cached && cached.html) {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.setHeader('X-Cache', 'STALE');
       res.setHeader('Cache-Control', 's-maxage=5, stale-while-revalidate=60');
-      return res.status(200).send(cachedHTML);
+      return res.status(200).send(cached.html);
     }
-    res.status(500).json({ error: error.message });
+    return res.status(500).json({ error: error.message });
   }
 };
